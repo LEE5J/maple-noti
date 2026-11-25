@@ -867,20 +867,24 @@ function findMinimap(fr) {
   return best;
 }
 
-const RUNE_MIN = 7, RUNE_MAX = 26;
+const RUNE_MIN = 5, RUNE_MAX = 26;
 
 const RUNE_SYM = .6;
 
-const RUNE_COLOR = [ 217, 105, 248 ], RUNE_COLOR_DIFF = 70;
+const RUNE_COLOR = [ 217, 105, 248 ], RUNE_COLOR_DIFF = 35;
 
-const RUNE_UNIFORM = .45;
+const RUNE_UNIFORM = .38;
 
-const runePurple = (r, g, b) => {
+const RUNE_EDGE_SAT = 45;
+
+const runeHue = (r, g, b, sat) => {
   const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
-  if (mx < 140 || mx - mn < 60 || g !== mn) return false;
+  if (mx < 140 || mx - mn < sat || g !== mn) return false;
   const h = mx === b ? 240 + 60 * (r - g) / (mx - mn) : 360 - 60 * (b - g) / (mx - mn);
   return h >= 255 && h <= 330;
 };
+
+const runePurple = (r, g, b) => runeHue(r, g, b, 60);
 
 function runeBlobs(m, W, H) {
   const seen = new Uint8Array(W * H), stack = [], out = [];
@@ -919,13 +923,36 @@ function runeBlobs(m, W, H) {
 }
 
 function runeShape(bl, W) {
-  const {pts: pts, x: bx, y: by, w: w, h: h} = bl;
-  if (w < RUNE_MIN || h < RUNE_MIN || w > RUNE_MAX || h > RUNE_MAX) return 0;
-  if (Math.max(w, h) / Math.min(w, h) > 1.35 || pts.length < .25 * w * h) return 0;
-  const box = new Uint8Array(w * h);
-  for (const p of pts) {
+  const {x: ox, y: oy, w: ow, h: oh} = bl;
+  if (ow < RUNE_MIN || oh < RUNE_MIN || ow > RUNE_MAX + 2 || oh > RUNE_MAX + 2) return 0;
+  const g = new Uint8Array(ow * oh);
+  for (const p of bl.pts) {
     const x = p % W, y = (p - x) / W;
-    box[(y - by) * w + (x - bx)] = 1;
+    g[(y - oy) * ow + (x - ox)] = 1;
+  }
+  const keep = [];
+  let x0 = ow, y0 = oh, x1 = -1, y1 = -1;
+  for (let y = 0; y < oh; y++) for (let x = 0; x < ow; x++) {
+    if (!g[y * ow + x]) continue;
+    let n = 0;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const nx = x + dx, ny = y + dy;
+      if ((dx || dy) && nx >= 0 && ny >= 0 && nx < ow && ny < oh) n += g[ny * ow + nx];
+    }
+    if (n < 2) continue;
+    keep.push(y * ow + x);
+    if (x < x0) x0 = x;
+    if (x > x1) x1 = x;
+    if (y < y0) y0 = y;
+    if (y > y1) y1 = y;
+  }
+  const w = x1 - x0 + 1, h = y1 - y0 + 1;
+  if (!keep.length || w < RUNE_MIN || h < RUNE_MIN || w > RUNE_MAX || h > RUNE_MAX) return 0;
+  if (Math.max(w, h) / Math.min(w, h) > 1.35 || keep.length < .25 * w * h) return 0;
+  const box = new Uint8Array(w * h);
+  for (const q of keep) {
+    const x = q % ow, y = (q - x) / ow;
+    box[(y - y0) * w + (x - x0)] = 1;
   }
   let lrI = 0, lrU = 0, udI = 0, udU = 0;
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
@@ -967,6 +994,27 @@ function modeColor(pts, data) {
   };
 }
 
+function vividColor(pts, data) {
+  const s = pts.map(p => {
+    const i = p * 4;
+    return [ Math.max(data[i], data[i + 1], data[i + 2]) - Math.min(data[i], data[i + 1], data[i + 2]), i ];
+  });
+  s.sort((a, b) => b[0] - a[0]);
+  const n = Math.ceil(s.length / 3);
+  let r = 0, g = 0, b = 0;
+  for (let k = 0; k < n; k++) {
+    const i = s[k][1];
+    r += data[i];
+    g += data[i + 1];
+    b += data[i + 2];
+  }
+  return {
+    r: r / n,
+    g: g / n,
+    b: b / n
+  };
+}
+
 function blobUniform(pts, data) {
   const c = modeColor(pts, data);
   let k = 0;
@@ -981,11 +1029,23 @@ function findRune(fr) {
   const {W: W, H: H, data: data} = fr;
   const m = new Uint8Array(W * H);
   for (let i = 0, p = 0; p < W * H; p++, i += 4) m[p] = runePurple(data[i], data[i + 1], data[i + 2]) ? 1 : 0;
+  const edge = [];
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const p = y * W + x, i = p * 4;
+    if (m[p] || !runeHue(data[i], data[i + 1], data[i + 2], RUNE_EDGE_SAT)) continue;
+    let near = false;
+    for (let dy = -1; dy <= 1 && !near; dy++) for (let dx = -1; dx <= 1 && !near; dx++) {
+      const nx = x + dx, ny = y + dy;
+      near = nx >= 0 && ny >= 0 && nx < W && ny < H && m[ny * W + nx] === 1;
+    }
+    if (near) edge.push(p);
+  }
+  for (const p of edge) m[p] = 1;
   let best = null;
   const consider = bl => {
     let sym = runeShape(bl, W);
     if (sym) {
-      const c = modeColor(bl.pts, data);
+      const c = vividColor(bl.pts, data);
       if (Math.abs(c.r - RUNE_COLOR[0]) + Math.abs(c.g - RUNE_COLOR[1]) + Math.abs(c.b - RUNE_COLOR[2]) > RUNE_COLOR_DIFF || blobUniform(bl.pts, data) < RUNE_UNIFORM) sym = 0;
     }
     if (sym && (!best || sym > best.sym)) best = {
